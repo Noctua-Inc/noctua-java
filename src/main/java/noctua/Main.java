@@ -1,16 +1,15 @@
 package noctua;
 
-import com.fasterxml.jackson.databind.node.ArrayNode;
 import io.github.cdimascio.dotenv.Dotenv;
 
 import noctua.bd.DBConnectionProvider;
 import noctua.bd.Mainframe;
 import noctua.jira.config.Jira;
-import noctua.logs.GerarLogs;
 import noctua.s3.S3Provider;
+import noctua.processamento.LeitorCSV;
+import noctua.processamento.AnalisadorMetricas;
 
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.core.RowMapper;
 
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.core.sync.RequestBody;
@@ -26,13 +25,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
-import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
 public class Main {
 
@@ -52,22 +45,62 @@ public class Main {
         DBConnectionProvider dbConnectionProvider = new DBConnectionProvider();
         JdbcTemplate conexao = dbConnectionProvider.getConnection();
         List<Mainframe> mainframes;
-        List<Empresa> empresas = new ArrayList<>();
+        List<Empresa> empresas;
 
         try {
-            List<Empresa> linhasEmpresa = conexao.query(
-                    "SELECT id_empresa, razao_social FROM empresa", new EmpresaMapper());
-            for (Empresa empresa : linhasEmpresa) {
-                adicionarEmpresa(empresas, empresa);
-            }
+            empresas = conexao.query(
+                    "SELECT id_empresa, razao_social FROM empresa",
+                    (linha, numLinha) -> {
+                        int id = linha.getInt("id_empresa");
+                        String razao_social = linha.getString("razao_social");
+                        String pasta = razao_social.toLowerCase().replace(" ", "_");
+
+                        return new Empresa(id, pasta, razao_social);
+                    });
+
             mainframes = conexao.query(
-                    "SELECT m.id_mainframe, m.fk_empresa, m.hostname, " +
-                            "c.id_componente, c.tipo, p.pico_min, p.pico_max " +
+                    "SELECT" +
+                            "    m.id_mainframe," +
+                            "    m.fk_empresa," +
+                            "    m.hostname," +
+                            "    c.id_componente," +
+                            "    c.tipo," +
+                            "    CASE " +
+                            "        WHEN c.tipo = 'CPU' THEN p.cpu_pct_min " +
+                            "        WHEN c.tipo = 'RAM' THEN p.ram_pct_min " +
+                            "        WHEN c.tipo = 'SWAP' THEN p.swap_pct_min " +
+                            "        WHEN c.tipo = 'DISCO' THEN p.disco_pct_min " +
+                            "    END AS pico_min, " +
+                            "    CASE " +
+                            "        WHEN c.tipo = 'CPU' THEN p.cpu_pct_max " +
+                            "        WHEN c.tipo = 'RAM' THEN p.ram_pct_max " +
+                            "        WHEN c.tipo = 'SWAP' THEN p.swap_pct_max " +
+                            "        WHEN c.tipo = 'DISCO' THEN p.disco_pct_max " +
+                            "    END AS pico_max " +
                             "FROM mainframe m " +
                             "JOIN parametro p ON p.id_mainframe = m.id_mainframe " +
-                            "JOIN componente c ON c.id_componente = p.id_componente",
+                            "JOIN componente c ON c.id_componente = p.id_componente " +
+                            "WHERE c.tipo IN ('CPU', 'RAM', 'SWAP', 'DISCO');",
 
-                    new MainframeMapper()
+                    (linha, numLinha) -> {
+                        int idMainframe = linha.getInt("id_mainframe");
+                        int idEmpresa = linha.getInt("fk_empresa");
+                        String hostname = linha.getString("hostname");
+                        int idComponente = linha.getInt("id_componente");
+                        String tipo = linha.getString("tipo");
+                        double picoMin = linha.getDouble("pico_min");
+                        double picoMax = linha.getDouble("pico_max");
+
+                        return new Mainframe(
+                                idMainframe,
+                                idEmpresa,
+                                hostname,
+                                idComponente,
+                                tipo,
+                                picoMin,
+                                picoMax
+                        );
+                    }
             );
         } catch (Exception e) {
             System.err.println(
@@ -78,17 +111,20 @@ public class Main {
 
 
         Jira jira = new Jira(baseUrl, email, apiToken);
+
         System.out.println("MySQL: " + empresas.size() + " pasta(s) de empresa e "
                 + mainframes.size() + " registro(s) de parâmetros carregados.");
+
         int lotesConcluidos = 0;
         int totalAlertas = 0;
+
         try (S3Client s3Client = new S3Provider().getS3Client()) {
             for (Empresa empresa : empresas) {
-                if (empresa.id == 0 || empresa.pastaAmbigua) {
-                    System.err.println("Pasta Silver ambígua para a empresa: " + empresa.pasta);
+                if (empresa.getId() == 0 || empresa.isPastaAmbigua()) {
+                    System.err.println("Pasta Silver ambígua para a empresa: " + empresa.getPasta());
                     continue;
                 }
-                String prefixo = empresa.pasta + "/02-silver/";
+                String prefixo = empresa.getPasta() + "/02-silver/";
                 System.out.println("Consultando prefixo Silver: " + prefixo);
                 int lotesEncontrados = 0;
                 ListObjectsV2Request requisicao = ListObjectsV2Request.builder()
@@ -120,58 +156,11 @@ public class Main {
         System.out.println("\nProcessamento finalizado. Lotes lidos: " + lotesConcluidos + " | Alertas: " + totalAlertas);
     }
 
-    private static void adicionarEmpresa(List<Empresa> empresas, Empresa novaEmpresa) {
-        for (Empresa empresa : empresas) {
-            if (empresa.pasta.equals(novaEmpresa.pasta)) {
-                empresa.pastaAmbigua = true;
-                return;
-            }
-        }
-        empresas.add(novaEmpresa);
-    }
-
-    private static class Empresa {
-        private final int id;
-        private final String pasta;
-        private final String razaoSocial;
-        private boolean pastaAmbigua;
-
-        private Empresa(int id, String pasta, String razaoSocial) {
-            this.id = id;
-            this.pasta = pasta;
-            this.razaoSocial = razaoSocial;
-        }
-    }
-
-    private static class EmpresaMapper implements RowMapper<Empresa> {
-        @Override
-        public Empresa mapRow(ResultSet linha, int numeroLinha) throws SQLException {
-            String razaoSocial = linha.getString("razao_social");
-            String pasta = razaoSocial.toLowerCase(Locale.ROOT).replace(' ', '_');
-            return new Empresa(linha.getInt("id_empresa"), pasta, razaoSocial);
-        }
-    }
-
-    private static class MainframeMapper implements RowMapper<Mainframe> {
-        @Override
-        public Mainframe mapRow(ResultSet linha, int numeroLinha) throws SQLException {
-            return new Mainframe(
-                    linha.getInt("id_mainframe"),
-                    linha.getInt("fk_empresa"),
-                    linha.getString("hostname"),
-                    linha.getInt("id_componente"),
-                    linha.getString("tipo"),
-                    linha.getInt("pico_min"),
-                    linha.getInt("pico_max")
-            );
-        }
-    }
-
     private static int processarLote(S3Client s3, Jira jira, String bucket, Empresa empresa, String chave,
                                    String hostname, List<Mainframe> mainframes)
             throws InterruptedException {
         String nome = chave.substring(chave.lastIndexOf('/') + 1, chave.length() - ".csv".length());
-        String marcador = empresa.pasta + "/04-controle/" + hostname + "/" + nome + ".concluido";
+        String marcador = empresa.getPasta() + "/04-controle/" + hostname + "/" + nome + ".concluido";
         if (marcadorExiste(s3, bucket, marcador)) {
             System.out.println("Lote já processado: " + chave);
             return -1;
@@ -179,20 +168,22 @@ public class Main {
 
         System.out.println("Processando arquivo: " + chave);
         GetObjectRequest download = GetObjectRequest.builder().bucket(bucket).key(chave).build();
-        List<String> alertas;
-        ArrayNode alertasGold = AlertasGold.novoArray();
+        List<Alerta> alertas;
+
         try (BufferedReader leitor = new BufferedReader(new InputStreamReader(
                 s3.getObject(download), StandardCharsets.UTF_8))) {
-            alertas = processarCsv(leitor, chave, hostname, empresa.id, mainframes,
-                    empresa.razaoSocial, alertasGold);
+
+            List<Captura> capturas = new LeitorCSV(bucket, s3).lerCSV(leitor, chave, hostname);
+            alertas = new AnalisadorMetricas().analisarCapturas(capturas, mainframes, empresa, chave);
+
         } catch (IOException e) {
             System.err.println("Erro ao processar " + chave + ": " + e.getMessage());
             return -1;
         }
 
-        String chaveGold = empresa.pasta + "/03-gold/alertas.json";
+        String chaveGold = empresa.getPasta() + "/03-gold/alertas.json";
         try {
-            AlertasGold.atualizar(s3, bucket, chaveGold, alertasGold);
+            AlertasGold.atualizar(s3, bucket, chaveGold, alertas);
         } catch (IOException | SdkException e) {
             System.err.println("Erro ao atualizar s3://" + bucket + "/" + chaveGold + ": " + e.getMessage());
             return -1;
@@ -202,10 +193,10 @@ public class Main {
         if (alertas.isEmpty()) {
             System.out.println("Nenhum alerta encontrado neste arquivo.");
         }
-        for (String alerta : alertas) {
-            System.out.println(alerta);
+        for (Alerta alerta : alertas) {
+            System.out.println(alerta.getMensagem());
             try {
-                String resposta = jira.createIssue("SUP", alerta, "Tarefa");
+                String resposta = jira.createIssue("SUP", alerta.getMensagem(), "Tarefa");
                 System.out.println("Chamado criado no Jira: " + resposta);
             } catch (IOException | RuntimeException e) {
                 System.err.println("Erro ao criar chamado para " + chave + ": " + e.getMessage());
@@ -250,222 +241,4 @@ public class Main {
         return null;
     }
 
-    static List<String> processarCsv(BufferedReader leitor, String chave, String hostnamePasta,
-                                    int idEmpresa, List<Mainframe> mainframes,
-                                    String razaoSocial, ArrayNode alertasGold) throws IOException {
-        List<String> alertas = new ArrayList<>();
-        String cabecalho = leitor.readLine();
-        if (cabecalho == null) {
-            throw new IOException("CSV sem cabeçalho.");
-        }
-
-        String[] colunas = cabecalho.replace("\uFEFF", "").split(",", -1);
-        int colunaHost = indice(colunas, "HostName");
-        int colunaCpu = indice(colunas, "Porcentagem_CPU");
-        int colunaRam = indice(colunas, "Porcentagem_RAM");
-        int colunaDisco = indice(colunas, "Porcentagem_Disco");
-        if (colunaHost < 0 || colunaCpu < 0 || colunaRam < 0 || colunaDisco < 0) {
-            throw new IOException("Cabeçalho de métricas inválido.");
-        }
-        int ultimaColuna = Math.max(colunaHost, colunaCpu);
-        ultimaColuna = Math.max(ultimaColuna, colunaRam);
-        ultimaColuna = Math.max(ultimaColuna, colunaDisco);
-
-        String linha;
-        int numeroLinha = 1;
-        boolean registrosInvalidos = false;
-        while ((linha = leitor.readLine()) != null) {
-            numeroLinha++;
-            if (linha.isBlank()) {
-                continue;
-            }
-            String[] dados = linha.split(",", -1);
-            if (dados.length <= ultimaColuna) {
-                System.err.println("Linha incompleta em " + chave + ":" + numeroLinha);
-                registrosInvalidos = true;
-                continue;
-            }
-            String hostname = dados[colunaHost].trim();
-            if (!hostnamePasta.equalsIgnoreCase(hostname)) {
-                System.err.println("Hostname diferente da pasta em " + chave + ":" + numeroLinha);
-                registrosInvalidos = true;
-                continue;
-            }
-
-            double porcentagemCpu;
-            double porcentagemRam;
-            double porcentagemDisco;
-            try {
-                porcentagemCpu = percentual(dados[colunaCpu]);
-                porcentagemRam = percentual(dados[colunaRam]);
-                porcentagemDisco = percentual(dados[colunaDisco]);
-            } catch (NumberFormatException e) {
-                System.err.println("Métrica inválida em " + chave + ":" + numeroLinha);
-                registrosInvalidos = true;
-                continue;
-            }
-
-            Integer idMainframe = null;
-            boolean ambiguo = false;
-            for (Mainframe mainframe : mainframes) {
-                if (corresponde(mainframe, idEmpresa, hostname)) {
-                    if (idMainframe != null && idMainframe != mainframe.getIdMainframe()) {
-                        ambiguo = true;
-                        break;
-                    }
-                    idMainframe = mainframe.getIdMainframe();
-                }
-            }
-            if (ambiguo) {
-                System.err.println("Mainframe ambíguo na empresa " + idEmpresa + ": " + hostname);
-                registrosInvalidos = true;
-                continue;
-            }
-
-            System.out.println("\nHostname: " + hostname);
-            System.out.println("CPU: " + porcentagemCpu + "%");
-            System.out.println("RAM: " + porcentagemRam + "%");
-            System.out.println("Disco: " + porcentagemDisco + "%");
-
-            boolean encontrado = false;
-
-            String statusCpu = "NORMAL";
-            String statusRam = "NORMAL";
-            String statusDisco = "NORMAL";
-
-            for (Mainframe mainframe : mainframes) {
-
-                if (!corresponde(mainframe, idEmpresa, hostname)) {
-                    continue;
-                }
-
-                encontrado = true;
-
-                System.out.println(
-                        "Mainframe encontrado no banco: " +
-                                mainframe.getIdMainframe()
-                );
-
-                String tipo = mainframe.getTipo();
-
-                Double valor = null;
-
-                if ("CPU".equalsIgnoreCase(tipo)) {
-                    valor = porcentagemCpu;
-
-                } else if ("RAM".equalsIgnoreCase(tipo)) {
-                    valor = porcentagemRam;
-
-                } else if ("Disco".equalsIgnoreCase(tipo)) {
-                    valor = porcentagemDisco;
-                }
-
-                if (valor == null) {
-                    System.out.println(
-                            "Componente não reconhecido: " + tipo
-                    );
-                    continue;
-                }
-
-                Integer minimo = mainframe.getPicoMin();
-                Integer maximo = mainframe.getPicoMax();
-
-                System.out.println("Componente: " + tipo);
-                System.out.println("Valor: " + valor + "%");
-                System.out.println("Mínimo: " + minimo + "%");
-                System.out.println("Máximo: " + maximo + "%");
-
-                if (valor < minimo || valor > maximo) {
-
-                    String alerta;
-
-                    if (valor < minimo) {
-                        alerta = hostname + " - " + tipo +
-                                " abaixo do limite mínimo: " +
-                                valor + "% (mínimo: " +
-                                minimo + "%)";
-
-                    } else {
-                        alerta = hostname + " - " + tipo +
-                                " acima do limite máximo: " +
-                                valor + "% (máximo: " +
-                                maximo + "%)";
-                    }
-
-                    alertas.add(alerta);
-                    AlertasGold.adicionar(alertasGold, chave, mainframe.getIdMainframe(),
-                            hostname, tipo, valor, minimo, maximo, razaoSocial);
-
-                    System.out.println("ALERTA: " + alerta);
-
-                    if ("CPU".equalsIgnoreCase(tipo)) {
-                        statusCpu = "ALERTA";
-
-                    } else if ("RAM".equalsIgnoreCase(tipo)) {
-                        statusRam = "ALERTA";
-
-                    } else if ("Disco".equalsIgnoreCase(tipo)) {
-                        statusDisco = "ALERTA";
-                    }
-
-                } else {
-                    System.out.println("Dentro dos limites.");
-                }
-            }
-
-            if (!encontrado) {
-                System.out.println(
-                        "Mainframe não cadastrado: " + hostname
-                );
-            }
-
-
-            GerarLogs log = new GerarLogs();
-
-            LocalDateTime agora = LocalDateTime.now();
-
-            DateTimeFormatter formato = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm:ss");
-
-            String horario = agora.format(formato);
-
-            log.registrar(
-                    horario,
-                    hostname,
-                    porcentagemCpu,
-                    statusCpu,
-                    porcentagemRam,
-                    statusRam,
-                    porcentagemDisco,
-                    statusDisco
-            );
-
-            System.out.println("Log registrado!");
-        }
-        if (registrosInvalidos) {
-            throw new IOException("CSV contém registros inválidos.");
-        }
-        return alertas;
-    }
-
-    private static boolean corresponde(Mainframe mainframe, int idEmpresa, String hostname) {
-        return mainframe.getIdEmpresa() == idEmpresa && mainframe.getHostname() != null
-                && mainframe.getHostname().trim().equalsIgnoreCase(hostname);
-    }
-
-    private static int indice(String[] colunas, String nome) {
-        for (int i = 0; i < colunas.length; i++) {
-            if (nome.equalsIgnoreCase(colunas[i].trim())) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    private static double percentual(String texto) {
-        double valor = Double.parseDouble(texto.trim());
-        if (!Double.isFinite(valor) || valor < 0 || valor > 100) {
-            throw new NumberFormatException("Percentual fora do intervalo de 0 a 100");
-        }
-        return valor;
-    }
 }

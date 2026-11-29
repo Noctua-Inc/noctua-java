@@ -8,11 +8,11 @@ public class Mainframe {
     private String hostname;
     private Integer idComponente;
     private String tipo;
-    private Integer picoMin;
-    private Integer picoMax;
+    private Double picoMin;
+    private Double picoMax;
 
     public Mainframe(Integer idMainframe, Integer idEmpresa, String hostname,
-                     Integer idComponente, String tipo, Integer picoMin, Integer picoMax) {
+                     Integer idComponente, String tipo, Double picoMin, Double picoMax) {
         this.idMainframe = idMainframe;
         this.idEmpresa = idEmpresa;
         this.hostname = hostname;
@@ -42,11 +42,11 @@ public class Mainframe {
         return tipo;
     }
 
-    public int getPicoMin() {
+    public Double getPicoMin() {
         return picoMin;
     }
 
-    public int getPicoMax() {
+    public Double getPicoMax() {
         return picoMax;
     }
 }
